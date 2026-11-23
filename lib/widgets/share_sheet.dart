@@ -4,8 +4,9 @@ import 'package:provider/provider.dart';
 import '../models/models.dart';
 import '../services/app_state.dart';
 import 'common.dart';
+import 'story_viewer.dart';
 
-/// แชร์โพสต์: ลงสตอรี่ / ส่งให้เพื่อนในแชท / คัดลอกข้อความ
+/// แชร์โพสต์: ลงสตอรี่ (เปิดหน้าแก้ไขและเลือกรูปแบบ 1-3 ก่อนลง) / ส่งให้เพื่อนในแชท / คัดลอกข้อความ
 Future<void> showShareSheet(BuildContext context, Post post) {
   return showModalBottomSheet<void>(
     context: context,
@@ -38,14 +39,13 @@ class _ShareSheetState extends State<_ShareSheet> {
           ListTile(
             leading: const Icon(Icons.auto_stories),
             title: const Text('เพิ่มลงสตอรี่ของคุณ'),
-            onTap: () async {
-              if (p.imageUrl == null) {
-                snack(context, 'โพสต์นี้ไม่มีรูปภาพ แชร์ลงสตอรี่ไม่ได้');
-                return;
-              }
-              final nav = Navigator.of(context);
-              final ok = await guard(context, () => s.shareToStory(p), ok: 'เพิ่มลงสตอรี่แล้ว');
-              if (ok) nav.pop();
+            subtitle: const Text('ปรับแต่งและเลือกรูปแบบก่อนแชร์ลงสตอรี่'),
+            onTap: () {
+              Navigator.pop(context);
+              Navigator.push(
+                context,
+                MaterialPageRoute(builder: (_) => StoryShareEditorPage(post: p)),
+              );
             },
           ),
           const Divider(),

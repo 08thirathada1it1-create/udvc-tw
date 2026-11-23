@@ -57,6 +57,12 @@ class _SearchPageState extends State<SearchPage> {
                         title: Text(u.name),
                         subtitle: Text('@${u.username} · ${u.major ?? ''}'),
                         onTap: () => openProfile(context, u.id),
+                        trailing: u.id == s.me?.id
+                            ? null
+                            : OutlinedButton(
+                                onPressed: () => s.toggleFollow(u.id),
+                                child: Text(s.isFollowing(u.id) ? 'กำลังติดตาม' : 'ติดตาม'),
+                              ),
                       ),
                   ],
                   if (posts.isNotEmpty) ...[

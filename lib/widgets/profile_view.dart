@@ -3,13 +3,13 @@ import 'package:provider/provider.dart';
 
 import '../models/models.dart';
 import '../pages/chat_room_page.dart';
+import '../pages/user_profile_page.dart';
 import '../services/app_state.dart';
 import '../theme.dart';
-import '../utils/format.dart';
 import 'common.dart';
 import 'item_viewer.dart';
 
-/// โปรไฟล์แบบ Instagram: รูป สถิติ ปุ่ม และแท็บ โพสต์ | ประกาศขาย | การ์ด
+/// โปรไฟล์แบบ Instagram: รูป สถิติ (โพสต์ | ประกาศขาย | กำลังติดตาม) ปุ่ม และแท็บ โพสต์ | ประกาศขาย
 /// ใช้ทั้งหน้า ME (own = true) และหน้าโปรไฟล์ของคนอื่น
 class ProfileView extends StatefulWidget {
   final Profile user;
@@ -24,12 +24,76 @@ class ProfileView extends StatefulWidget {
 class _ProfileViewState extends State<ProfileView> {
   int tab = 0;
 
+  void _showFollowingSheet(BuildContext context, AppState s, Profile u) {
+    final ids = s.followingIdsOf(u.id).toList();
+    showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      isScrollControlled: true,
+      builder: (ctx) {
+        final state = ctx.watch<AppState>();
+        final list = state.followingIdsOf(u.id).toList();
+        return SafeArea(
+          child: ConstrainedBox(
+            constraints: BoxConstraints(maxHeight: MediaQuery.of(ctx).size.height * 0.65),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 8),
+                  child: Text(
+                    'กำลังติดตาม (${list.length})',
+                    style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+                  ),
+                ),
+                const Divider(height: 1),
+                if (list.isEmpty)
+                  const Padding(
+                    padding: EdgeInsets.all(32),
+                    child: Text('ยังไม่ได้ติดตามใคร'),
+                  )
+                else
+                  Flexible(
+                    child: ListView.builder(
+                      shrinkWrap: true,
+                      itemCount: list.length,
+                      itemBuilder: (_, idx) {
+                        final target = state.pf(list[idx]);
+                        final following = state.isFollowing(target.id);
+                        return ListTile(
+                          leading: Avatar(target),
+                          title: Text(target.name, style: const TextStyle(fontWeight: FontWeight.bold)),
+                          subtitle: Text('@${target.username}'),
+                          onTap: () {
+                            Navigator.pop(ctx);
+                            openProfile(context, target.id);
+                          },
+                          trailing: target.id == state.me?.id
+                              ? null
+                              : OutlinedButton(
+                                  onPressed: () => state.toggleFollow(target.id),
+                                  child: Text(following ? 'กำลังติดตาม' : 'ติดตาม'),
+                                ),
+                        );
+                      },
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final s = context.watch<AppState>();
     final u = widget.user;
     final posts = s.posts.where((p) => p.authorId == u.id && !p.isStory).toList();
     final items = s.products.where((m) => m.sellerId == u.id).toList();
+    final followingCount = s.followingIdsOf(u.id).length;
+    final isFollowingUser = s.isFollowing(u.id);
     final tabs = ['▦ โพสต์', '🛍️ ประกาศขาย'];
     if (tab >= tabs.length) tab = 0;
 
@@ -48,6 +112,14 @@ class _ProfileViewState extends State<ProfileView> {
           child: Row(mainAxisAlignment: MainAxisAlignment.spaceAround, children: [
             _stat('${posts.length}', 'โพสต์'),
             _stat('${items.length}', 'ประกาศขาย'),
+            InkWell(
+              borderRadius: BorderRadius.circular(8),
+              onTap: () => _showFollowingSheet(context, s, u),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                child: _stat('$followingCount', 'กำลังติดตาม'),
+              ),
+            ),
           ]),
         ),
       ]),
@@ -69,22 +141,37 @@ class _ProfileViewState extends State<ProfileView> {
           ),
         ])
       else if (!widget.own)
-        SizedBox(
-          width: double.infinity,
-          child: FilledButton.icon(
-            icon: const Icon(Icons.chat_bubble_outline),
-            label: const Text('ส่งข้อความ'),
-            onPressed: () async {
-              final nav = Navigator.of(context);
-              try {
-                final id = await s.startChat(u.id);
-                nav.push(MaterialPageRoute(builder: (_) => ChatRoomPage(chatId: id)));
-              } catch (e) {
-                if (context.mounted) snack(context, errText(e));
-              }
-            },
+        Row(children: [
+          Expanded(
+            child: isFollowingUser
+                ? OutlinedButton.icon(
+                    icon: const Icon(Icons.check, size: 18),
+                    label: const Text('กำลังติดตาม'),
+                    onPressed: () => s.toggleFollow(u.id),
+                  )
+                : FilledButton.icon(
+                    icon: const Icon(Icons.person_add_alt_1, size: 18),
+                    label: const Text('ติดตาม'),
+                    onPressed: () => s.toggleFollow(u.id),
+                  ),
           ),
-        ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: OutlinedButton.icon(
+              icon: const Icon(Icons.chat_bubble_outline, size: 18),
+              label: const Text('ส่งข้อความ'),
+              onPressed: () async {
+                final nav = Navigator.of(context);
+                try {
+                  final id = await s.startChat(u.id);
+                  nav.push(MaterialPageRoute(builder: (_) => ChatRoomPage(chatId: id)));
+                } catch (e) {
+                  if (context.mounted) snack(context, errText(e));
+                }
+              },
+            ),
+          ),
+        ]),
       const SizedBox(height: 12),
       Row(children: [
         for (int i = 0; i < tabs.length; i++)

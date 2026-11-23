@@ -51,6 +51,33 @@ class Post {
   });
   int get commentCount => comments.fold(0, (a, c) => a + 1 + c.replies.length);
 
+  /// ตรวจว่าสตอรี่นี้เป็นการแชร์โพสต์หรือไม่ (รูปแบบ: [[SHARED_POST:<postId>:<style>]]ข้อความ)
+  static final RegExp _sharedRe = RegExp(r'^\[\[SHARED_POST:([^:\]]+):(\d+)\]\]\s*(.*)$', dotAll: true);
+
+  bool get isSharedPostStory => isStory && _sharedRe.hasMatch(caption);
+
+  String? get sharedPostId {
+    final m = _sharedRe.firstMatch(caption);
+    return m?.group(1);
+  }
+
+  int get sharedPostStyle {
+    final m = _sharedRe.firstMatch(caption);
+    return int.tryParse(m?.group(2) ?? '0') ?? 0;
+  }
+
+  String get displayCaption {
+    final m = _sharedRe.firstMatch(caption);
+    return m != null ? (m.group(3) ?? '') : caption;
+  }
+
+  static String encodeSharedStoryCaption({
+    required String postId,
+    required int style,
+    String extraText = '',
+  }) =>
+      '[[SHARED_POST:$postId:$style]]${extraText.trim()}';
+
   factory Post.fromJson(Map<String, dynamic> j) {
     final all = ((j['comments'] as List?) ?? const []).map((c) {
       final m = c as Map<String, dynamic>;
@@ -112,8 +139,21 @@ class Product {
 class Buddy {
   final String id, ownerId, type, title, bio;
   final String? imageUrl;
-  Buddy({required this.id, required this.ownerId, required this.type, required this.title,
-      required this.bio, this.imageUrl});
+  final DateTime createdAt;
+  Buddy({
+    required this.id,
+    required this.ownerId,
+    required this.type,
+    required this.title,
+    required this.bio,
+    required this.createdAt,
+    this.imageUrl,
+  });
+
+  /// เวลาที่เหลือก่อนครบ 24 ชั่วโมง
+  Duration get remaining => const Duration(hours: 24) - DateTime.now().difference(createdAt);
+  bool get isExpired => DateTime.now().difference(createdAt).inHours >= 24;
+
   factory Buddy.fromJson(Map<String, dynamic> j) => Buddy(
         id: j['id'] as String,
         ownerId: j['owner_id'] as String,
@@ -121,6 +161,7 @@ class Buddy {
         title: j['title'] as String,
         bio: (j['bio'] ?? '') as String,
         imageUrl: j['image_url'] as String?,
+        createdAt: j['created_at'] != null ? _dt(j['created_at']) : DateTime.now(),
       );
 }
 

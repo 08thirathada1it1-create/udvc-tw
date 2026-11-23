@@ -3,11 +3,12 @@ import 'package:provider/provider.dart';
 
 import '../models/models.dart';
 import '../services/app_state.dart';
+import '../theme.dart';
 import '../utils/format.dart';
 import '../widgets/common.dart';
 import 'chat_room_page.dart';
 
-/// รายการแชท (แบบ IG: ช่องค้นหา + ข้อความล่าสุด + เวลา)
+/// รายการแชท (แบบ IG: ช่องค้นหา + ข้อความล่าสุด + เวลา + จุดแจ้งเตือนข้อความใหม่)
 class ChatsPage extends StatefulWidget {
   const ChatsPage({super.key});
   @override
@@ -59,19 +60,39 @@ class _ChatsPageState extends State<ChatsPage> {
                   onRefresh: () => s.reload(['chats']),
                   child: ListView(children: [
                     for (final c in list)
-                      ListTile(
-                        leading: Avatar(s.pf(c.otherId), radius: 26),
-                        title: Text(s.pf(c.otherId).name, style: const TextStyle(fontWeight: FontWeight.bold)),
-                        subtitle: Text(
-                          '${_preview(s, c.last)}${c.last != null ? ' · ${shortTime(c.last!.createdAt)}' : ''}',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                        onTap: () => Navigator.push(
-                          context,
-                          MaterialPageRoute(builder: (_) => ChatRoomPage(chatId: c.id)),
-                        ),
-                      ),
+                      Builder(builder: (context) {
+                        final unread = s.isChatUnread(c);
+                        return ListTile(
+                          leading: Avatar(s.pf(c.otherId), radius: 26),
+                          title: Text(
+                            s.pf(c.otherId).name,
+                            style: TextStyle(fontWeight: unread ? FontWeight.w900 : FontWeight.bold),
+                          ),
+                          subtitle: Text(
+                            '${_preview(s, c.last)}${c.last != null ? ' · ${shortTime(c.last!.createdAt)}' : ''}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontWeight: unread ? FontWeight.bold : FontWeight.normal,
+                              color: unread ? Theme.of(context).colorScheme.onSurface : null,
+                            ),
+                          ),
+                          trailing: unread
+                              ? Container(
+                                  width: 10,
+                                  height: 10,
+                                  decoration: const BoxDecoration(color: kAccent, shape: BoxShape.circle),
+                                )
+                              : null,
+                          onTap: () {
+                            s.markChatRead(c.id);
+                            Navigator.push(
+                              context,
+                              MaterialPageRoute(builder: (_) => ChatRoomPage(chatId: c.id)),
+                            );
+                          },
+                        );
+                      }),
                   ]),
                 ),
         ),

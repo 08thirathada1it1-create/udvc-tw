@@ -58,6 +58,22 @@ class _PostCardState extends State<PostCard> {
                 ]),
               ),
             ),
+            if (p.authorId != s.me!.id)
+              TextButton(
+                onPressed: () => s.toggleFollow(p.authorId),
+                style: TextButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                ),
+                child: Text(
+                  s.isFollowing(p.authorId) ? 'กำลังติดตาม' : 'ติดตาม',
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.bold,
+                    color: s.isFollowing(p.authorId) ? Theme.of(context).hintColor : null,
+                  ),
+                ),
+              ),
             if (canDelete)
               IconButton(
                 icon: const Icon(Icons.delete_outline),

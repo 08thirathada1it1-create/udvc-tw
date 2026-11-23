@@ -27,7 +27,12 @@ class StoryTray extends StatelessWidget {
     }
     final myId = s.me!.id;
     final others = groups.keys.where((k) => k != myId).toList()
-      ..sort((a, b) => groups[b]!.last.createdAt.compareTo(groups[a]!.last.createdAt));
+      ..sort((a, b) {
+        final seenA = s.areAllStoriesSeen(groups[a]!);
+        final seenB = s.areAllStoriesSeen(groups[b]!);
+        if (seenA != seenB) return seenA ? 1 : -1;
+        return groups[b]!.last.createdAt.compareTo(groups[a]!.last.createdAt);
+      });
     final order = [if (groups.containsKey(myId)) myId, ...others];
     final lists = [for (final k in order) groups[k]!];
 
@@ -45,6 +50,7 @@ class StoryTray extends StatelessWidget {
             user: s.me!,
             label: 'สตอรี่ของคุณ',
             ring: groups.containsKey(myId),
+            seen: groups.containsKey(myId) && s.areAllStoriesSeen(groups[myId]!),
             plus: true,
             onTap: () => groups.containsKey(myId)
                 ? open(myId)
@@ -52,7 +58,14 @@ class StoryTray extends StatelessWidget {
             onPlus: () => Navigator.push(context, slideFromLeft(const CreatePostPage(initialStory: true))),
           ),
           for (final k in others)
-            _bubble(context, user: s.pf(k), label: s.pf(k).username, ring: true, onTap: () => open(k)),
+            _bubble(
+              context,
+              user: s.pf(k),
+              label: s.pf(k).username,
+              ring: true,
+              seen: s.areAllStoriesSeen(groups[k]!),
+              onTap: () => open(k),
+            ),
         ],
       ),
     );
@@ -63,8 +76,10 @@ class StoryTray extends StatelessWidget {
       required String label,
       required bool ring,
       required VoidCallback onTap,
+      bool seen = false,
       bool plus = false,
       VoidCallback? onPlus}) {
+    final ringColor = seen ? Colors.grey.withOpacity(0.55) : kAccent;
     return Padding(
       padding: const EdgeInsets.only(right: 12),
       child: SizedBox(
@@ -78,7 +93,7 @@ class StoryTray extends StatelessWidget {
                 padding: const EdgeInsets.all(2),
                 decoration: BoxDecoration(
                   shape: BoxShape.circle,
-                  border: ring ? Border.all(color: kAccent, width: 2.5) : null,
+                  border: ring ? Border.all(color: ringColor, width: seen ? 2.0 : 2.5) : null,
                 ),
                 child: Avatar(user, radius: 28),
               ),

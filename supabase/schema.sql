@@ -56,6 +56,18 @@ language sql security definer set search_path = public stable as $$
   select not exists (select 1 from public.profiles where username = lower(u))
 $$;
 
+-- ---------- ระบบติดตาม (Follow) ----------
+create table if not exists public.follows (
+  follower_id uuid not null default auth.uid() references public.profiles(id) on delete cascade,
+  following_id uuid not null references public.profiles(id) on delete cascade,
+  created_at timestamptz not null default now(),
+  primary key (follower_id, following_id)
+);
+alter table public.follows enable row level security;
+create policy "follows read"   on public.follows for select to authenticated using (true);
+create policy "follows insert" on public.follows for insert to authenticated with check (follower_id = auth.uid());
+create policy "follows delete" on public.follows for delete to authenticated using (follower_id = auth.uid());
+
 -- ---------- โพสต์ / สตอรี่ ----------
 create table public.posts (
   id uuid primary key default gen_random_uuid(),

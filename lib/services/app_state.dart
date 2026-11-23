@@ -33,6 +33,15 @@ class AppState extends ChangeNotifier {
 
   ThemeMode themeMode = ThemeMode.system;
   Set<String> passed = {};
+  Set<String> seenStories = {};
+  Map<String, Set<String>> followsByUser = {};
+  Map<String, String> lastReadMsgId = {};
+  final Set<String> _notifiedMsgIds = {};
+  String? activeChatId;
+  String? incomingBannerChatId;
+  Message? incomingBannerMessage;
+  Timer? _bannerTimer;
+  bool _initialChatsLoaded = false;
   bool booting = true;
 
   SharedPreferences? _prefs;
@@ -57,6 +66,86 @@ class AppState extends ChangeNotifier {
     return null;
   }
 
+  // ---------------------------------------------------------------- ระบบติดตาม (Follow)
+  Set<String> followingIdsOf(String userId) => followsByUser[userId] ?? const <String>{};
+  bool isFollowing(String targetId) => me != null && followingIdsOf(me!.id).contains(targetId);
+
+  Future<void> toggleFollow(String targetId) async {
+    if (me == null || targetId == me!.id) return;
+    final mySet = Set<String>.from(followsByUser[me!.id] ?? const <String>{});
+    final wasFollowing = mySet.contains(targetId);
+    if (wasFollowing) {
+      mySet.remove(targetId);
+    } else {
+      mySet.add(targetId);
+    }
+    followsByUser[me!.id] = mySet;
+    await _prefs?.setStringList('following_${me!.id}', mySet.toList());
+    notifyListeners();
+    try {
+      if (wasFollowing) {
+        await sb.from('follows').delete().match({'follower_id': me!.id, 'following_id': targetId});
+      } else {
+        await sb.from('follows').insert({'follower_id': me!.id, 'following_id': targetId});
+      }
+    } catch (_) {
+      // หากฐานข้อมูลยังไม่ได้รันตาราง follows จะเก็บในเครื่องและทำงานต่อได้ทันที
+    }
+  }
+
+  // ---------------------------------------------------------------- สถานะดูสตอรี่ (ขอบสีเทาแบบ IG)
+  bool isStorySeen(String storyId) => seenStories.contains(storyId);
+
+  bool areAllStoriesSeen(List<Post> group) =>
+      group.isNotEmpty && group.every((p) => seenStories.contains(p.id));
+
+  Future<void> markStorySeen(String storyId) async {
+    if (me == null || seenStories.contains(storyId)) return;
+    seenStories.add(storyId);
+    await _prefs?.setStringList('seen_stories_${me!.id}', seenStories.toList());
+    notifyListeners();
+  }
+
+  // ---------------------------------------------------------------- แจ้งเตือนแชทแบบ IG
+  bool isChatUnread(Chat c) {
+    final l = c.last;
+    if (l == null || me == null) return false;
+    if (l.senderId == me!.id) return false;
+    if (activeChatId == c.id) return false;
+    return lastReadMsgId[c.id] != l.id;
+  }
+
+  int get unreadChatCount => chats.where(isChatUnread).length;
+
+  Future<void> markChatRead(String chatId) async {
+    if (me == null) return;
+    final c = chatById(chatId);
+    final lastId = c?.last?.id;
+    if (lastId != null && lastReadMsgId[chatId] != lastId) {
+      lastReadMsgId[chatId] = lastId;
+      await _prefs?.setString('chat_read_${me!.id}_$chatId', lastId);
+      if (incomingBannerChatId == chatId) {
+        incomingBannerChatId = null;
+        incomingBannerMessage = null;
+      }
+      notifyListeners();
+    }
+  }
+
+  void setActiveChat(String? chatId) {
+    activeChatId = chatId;
+    if (chatId != null) {
+      markChatRead(chatId);
+    }
+  }
+
+  void dismissIncomingBanner() {
+    _bannerTimer?.cancel();
+    incomingBannerChatId = null;
+    incomingBannerMessage = null;
+    notifyListeners();
+  }
+
   // ---------------------------------------------------------------- เริ่มต้น
   Future<void> init() async {
     _prefs = await SharedPreferences.getInstance();
@@ -73,6 +162,7 @@ class AppState extends ChangeNotifier {
   void dispose() {
     _authSub?.cancel();
     _debounce?.cancel();
+    _bannerTimer?.cancel();
     _unsubscribe();
     super.dispose();
   }
@@ -85,6 +175,7 @@ class AppState extends ChangeNotifier {
     'events': _loadEvents,
     'reports': _loadReports,
     'chats': _loadChats,
+    'follows': _loadFollows,
   };
 
   Future<void> boot() async {
@@ -92,6 +183,8 @@ class AppState extends ChangeNotifier {
     if (session == null) {
       me = null;
       posts = []; products = []; buddies = []; events = []; reports = []; chats = [];
+      followsByUser = {};
+      _initialChatsLoaded = false;
       _unsubscribe();
       booting = false;
       notifyListeners();
@@ -106,7 +199,10 @@ class AppState extends ChangeNotifier {
         notifyListeners();
         return;
       }
-      await Future.wait(['posts', 'products', 'buddies', 'events', 'reports', 'chats']
+      seenStories = (_prefs?.getStringList('seen_stories_${me!.id}') ?? []).toSet();
+      followsByUser[me!.id] = (_prefs?.getStringList('following_${me!.id}') ?? []).toSet();
+      _initialChatsLoaded = false;
+      await Future.wait(['posts', 'products', 'buddies', 'events', 'reports', 'chats', 'follows']
           .map((n) => _loaders[n]!().catchError((Object e) {})));
       _subscribe();
     } catch (e) {
@@ -187,7 +283,35 @@ class AppState extends ChangeNotifier {
 
   Future<void> _loadBuddies() async {
     final data = await sb.from('buddies').select().order('created_at', ascending: false).limit(200);
-    buddies = data.map((j) => Buddy.fromJson(j)).toList();
+    final all = data.map((j) => Buddy.fromJson(j)).toList();
+    final expired = all.where((b) => b.isExpired).toList();
+    buddies = all.where((b) => !b.isExpired).toList();
+    // ลบการ์ดที่ครบ 24 ชั่วโมงแล้วออกจากฐานข้อมูลอัตโนมัติ
+    for (final b in expired) {
+      if (me != null && (b.ownerId == me!.id || isAdmin)) {
+        sb.from('buddies').delete().eq('id', b.id).then((_) {}, onError: (_) {});
+      }
+    }
+  }
+
+  Future<void> _loadFollows() async {
+    if (me == null) return;
+    final localSet = (_prefs?.getStringList('following_${me!.id}') ?? []).toSet();
+    followsByUser[me!.id] = localSet;
+    try {
+      final data = await sb.from('follows').select('follower_id,following_id');
+      final map = <String, Set<String>>{};
+      for (final row in data) {
+        final f = row['follower_id'] as String;
+        final t = row['following_id'] as String;
+        map.putIfAbsent(f, () => <String>{}).add(t);
+      }
+      map.putIfAbsent(me!.id, () => <String>{}).addAll(localSet);
+      followsByUser = map;
+      await _prefs?.setStringList('following_${me!.id}', followsByUser[me!.id]!.toList());
+    } catch (_) {
+      // ใช้ข้อมูลในเครื่องหากยังไม่ได้สร้างตาราง follows
+    }
   }
 
   Future<void> _loadEvents() async {
@@ -211,7 +335,36 @@ class AppState extends ChangeNotifier {
             'messages(id,sender_id,body,image_url,post_id,liked,created_at)')
         .order('created_at', referencedTable: 'messages', ascending: false)
         .limit(200, referencedTable: 'messages');
-    chats = data.map((j) => Chat.fromJson(j, me!.id)).toList();
+    final loaded = data.map((j) => Chat.fromJson(j, me!.id)).toList();
+    for (final c in loaded) {
+      final savedRead = _prefs?.getString('chat_read_${me!.id}_${c.id}');
+      if (savedRead != null) {
+        lastReadMsgId[c.id] = savedRead;
+      }
+      final l = c.last;
+      if (l != null) {
+        if (!_initialChatsLoaded) {
+          _notifiedMsgIds.add(l.id);
+        } else if (!_notifiedMsgIds.contains(l.id)) {
+          _notifiedMsgIds.add(l.id);
+          if (l.senderId != me!.id && activeChatId != c.id) {
+            incomingBannerChatId = c.id;
+            incomingBannerMessage = l;
+            _bannerTimer?.cancel();
+            _bannerTimer = Timer(const Duration(seconds: 4), () {
+              incomingBannerChatId = null;
+              incomingBannerMessage = null;
+              notifyListeners();
+            });
+          } else if (activeChatId == c.id) {
+            lastReadMsgId[c.id] = l.id;
+            _prefs?.setString('chat_read_${me!.id}_${c.id}', l.id);
+          }
+        }
+      }
+    }
+    _initialChatsLoaded = true;
+    chats = loaded;
   }
 
   // ---------------------------------------------------------- สมัคร / เข้าระบบ
@@ -344,13 +497,19 @@ class AppState extends ChangeNotifier {
     }
   }
 
-  Future<void> shareToStory(Post p) async {
-    await sb.from('posts').insert({'caption': p.caption, 'image_url': p.imageUrl, 'is_story': true});
+  Future<void> shareToStory(Post p, {int style = 0, String extraText = ''}) async {
+    final encodedCaption = Post.encodeSharedStoryCaption(
+      postId: p.id,
+      style: style,
+      extraText: extraText,
+    );
+    await sb.from('posts').insert({'caption': encodedCaption, 'image_url': p.imageUrl, 'is_story': true});
     await reload(['posts']);
   }
 
   Future<void> sendPostToChat(String chatId, Post p) async {
-    final text = p.caption.length > 60 ? p.caption.substring(0, 60) : p.caption;
+    final raw = p.displayCaption;
+    final text = raw.length > 60 ? raw.substring(0, 60) : raw;
     await sb.from('messages').insert({'chat_id': chatId, 'body': '📎 โพสต์: $text', 'post_id': p.id});
     await reload(['chats']);
   }

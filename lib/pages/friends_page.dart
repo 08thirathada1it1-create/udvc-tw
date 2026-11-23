@@ -33,6 +33,15 @@ class _FriendsPageState extends State<FriendsPage> {
     }
   }
 
+  String _remainText(Buddy b) {
+    final rem = b.remaining;
+    if (rem.isNegative) return 'หมดอายุแล้ว';
+    final h = rem.inHours;
+    final m = rem.inMinutes % 60;
+    if (h > 0) return '⏳ เหลือ $h ชม. $m นาที';
+    return '⏳ เหลือ $m นาที';
+  }
+
   void _addCard() {
     final s = context.read<AppState>();
     final image = ValueNotifier<Uint8List?>(null);
@@ -41,8 +50,27 @@ class _FriendsPageState extends State<FriendsPage> {
     final bio = TextEditingController();
     showFormSheet(
       context,
-      title: 'สร้างการ์ดหาเพื่อน',
+      title: 'สร้างการ์ดหาเพื่อน (แสดง 24 ชม.)',
       fields: [
+        Container(
+          padding: const EdgeInsets.all(10),
+          decoration: BoxDecoration(
+            color: kAccent.withOpacity(0.12),
+            borderRadius: BorderRadius.circular(12),
+          ),
+          child: const Row(
+            children: [
+              Icon(Icons.timer_outlined, color: kAccent, size: 18),
+              SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  'การ์ดจะมีเวลาแสดง 24 ชั่วโมง และจะถูกลบออกเองอัตโนมัติ',
+                  style: TextStyle(fontSize: 12),
+                ),
+              ),
+            ],
+          ),
+        ),
         ImagePickerBox(bytes: image, aspect: 1.2),
         DropField(label: 'ประเภท', items: kBuddyTypes, value: type),
         textField('หัวข้อ *', title, hint: 'เช่น หาเพื่อนติวบัญชี', maxLength: 80),
@@ -64,8 +92,13 @@ class _FriendsPageState extends State<FriendsPage> {
   @override
   Widget build(BuildContext context) {
     final s = context.watch<AppState>();
+    final myCards = s.buddies.where((b) => b.ownerId == s.me!.id && !b.isExpired).toList();
     final deck = s.buddies
-        .where((b) => b.ownerId != s.me!.id && !s.passed.contains(b.id) && (filter == 'ทั้งหมด' || b.type == filter))
+        .where((b) =>
+            !b.isExpired &&
+            b.ownerId != s.me!.id &&
+            !s.passed.contains(b.id) &&
+            (filter == 'ทั้งหมด' || b.type == filter))
         .toList();
     final b = deck.isEmpty ? null : deck.first;
 
@@ -83,16 +116,49 @@ class _FriendsPageState extends State<FriendsPage> {
           selected: filter,
           onSelected: (v) => setState(() => filter = v),
         ),
+        if (myCards.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              decoration: BoxDecoration(
+                color: kAccent.withOpacity(0.12),
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(color: kAccent.withOpacity(0.35)),
+              ),
+              child: Row(
+                children: [
+                  const Icon(Icons.auto_awesome, color: kAccent, size: 18),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      'การ์ดของคุณ: "${myCards.first.title}" (${_remainText(myCards.first)})',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                    ),
+                  ),
+                  InkWell(
+                    onTap: () => guard(context, () => s.deleteBuddy(myCards.first.id), ok: 'ลบการ์ดของคุณแล้ว'),
+                    child: const Padding(
+                      padding: EdgeInsets.all(4),
+                      child: Icon(Icons.delete_outline, size: 18, color: Colors.redAccent),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
         Expanded(
           child: b == null
               ? EmptyState(
-                  'ไม่มีโปรไฟล์ให้ดูแล้ว\nกด + เพื่อสร้างการ์ดของคุณ',
+                  'ไม่มีโปรไฟล์ให้ดูแล้ว\nกด + เพื่อสร้างการ์ดของคุณ (แสดง 24 ชม.)',
                   action: OutlinedButton(onPressed: s.resetPassed, child: const Text('ดูใหม่อีกครั้ง')),
                 )
               : Column(children: [
                   Expanded(
                     child: Padding(
-                      padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+                      padding: const EdgeInsets.fromLTRB(24, 4, 24, 8),
                       child: Dismissible(
                         key: ValueKey(b.id),
                         background: _swipeBg(Alignment.centerLeft, Colors.green, Icons.favorite),
@@ -104,7 +170,7 @@ class _FriendsPageState extends State<FriendsPage> {
                             s.pass(b.id);
                           }
                         },
-                        child: _BuddyCard(buddy: b, owner: s.pf(b.ownerId)),
+                        child: _BuddyCard(buddy: b, owner: s.pf(b.ownerId), remainLabel: _remainText(b)),
                       ),
                     ),
                   ),
@@ -142,7 +208,8 @@ class _FriendsPageState extends State<FriendsPage> {
 class _BuddyCard extends StatelessWidget {
   final Buddy buddy;
   final Profile owner;
-  const _BuddyCard({required this.buddy, required this.owner});
+  final String remainLabel;
+  const _BuddyCard({required this.buddy, required this.owner, required this.remainLabel});
   @override
   Widget build(BuildContext context) => ClipRRect(
         borderRadius: BorderRadius.circular(22),
@@ -150,6 +217,21 @@ class _BuddyCard extends StatelessWidget {
           buddy.imageUrl != null
               ? NetImage(buddy.imageUrl!)
               : Container(color: kAccent.withOpacity(.2), child: Center(child: Avatar(owner, radius: 60))),
+          Positioned(
+            top: 12,
+            right: 12,
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+              decoration: BoxDecoration(
+                color: Colors.black54,
+                borderRadius: BorderRadius.circular(20),
+              ),
+              child: Text(
+                remainLabel,
+                style: const TextStyle(color: Colors.white, fontSize: 11, fontWeight: FontWeight.w600),
+              ),
+            ),
+          ),
           Positioned(
             left: 0,
             right: 0,
