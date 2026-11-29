@@ -267,7 +267,7 @@ create policy "images read"   on storage.objects for select using (bucket_id = '
 create policy "images upload" on storage.objects for insert to authenticated
   with check (bucket_id = 'images' and (storage.foldername(name))[1] = auth.uid()::text);
 create policy "images delete" on storage.objects for delete to authenticated
-  using (bucket_id = 'images' and (storage.foldername(name))[1] = auth.uid()::text);
+  using (bucket_id = 'images' and ((storage.foldername(name))[1] = auth.uid()::text or public.is_admin()));
 
 -- ============================================================
 -- Realtime (ให้แชทและฟีดอัปเดตทันที)

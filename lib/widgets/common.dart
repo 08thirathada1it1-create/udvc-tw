@@ -1,13 +1,29 @@
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:url_launcher/url_launcher.dart';
-import 'package:flutter/services.dart';
+import 'package:video_player/video_player.dart';
 
 import '../models/models.dart';
 import '../services/app_state.dart';
 import '../theme.dart';
+import 'ig_camera_page.dart';
+
+/// จำกัดวิดีโอไม่เกิน 15 วินาที และขนาดไม่เกิน 15 MB
+const Duration kMaxVideoDuration = Duration(seconds: 15);
+const int kMaxVideoBytes = 15 * 1024 * 1024; // 15 MB
+
+bool isVideoUrl(String? url) {
+  if (url == null || url.isEmpty) return false;
+  final clean = url.split('?').first.toLowerCase();
+  return clean.endsWith('.mp4') ||
+      clean.endsWith('.mov') ||
+      clean.endsWith('.webm') ||
+      clean.endsWith('.m4v') ||
+      url.contains('media=video');
+}
 
 void snack(BuildContext context, String msg) {
   ScaffoldMessenger.of(context)
@@ -71,29 +87,43 @@ Future<bool> confirmDelete(BuildContext context, {String title = 'ยืนย�
   return r ?? false;
 }
 
-/// เลือกรูปจากกล้องหรือแกลเลอรี
-Future<Uint8List?> pickImage(BuildContext context) async {
-  final src = await showModalBottomSheet<ImageSource>(
-    context: context,
-    builder: (ctx) => SafeArea(
-      child: Column(mainAxisSize: MainAxisSize.min, children: [
-        ListTile(
-          leading: const Icon(Icons.photo_camera),
-          title: const Text('ถ่ายรูป'),
-          onTap: () => Navigator.pop(ctx, ImageSource.camera),
-        ),
-        ListTile(
-          leading: const Icon(Icons.photo_library),
-          title: const Text('เลือกจากแกลเลอรี'),
-          onTap: () => Navigator.pop(ctx, ImageSource.gallery),
-        ),
-      ]),
+/// ข้อมูลไฟล์สื่อ (รูปภาพหรือวิดีโอ) ที่ผ่านหน้ากล้อง/หน้าแก้ไขแบบ IG แล้ว
+class PickedMedia {
+  final Uint8List bytes;
+  final bool isVideo;
+  final String ext;
+  final String? caption;
+  const PickedMedia({
+    required this.bytes,
+    this.isVideo = false,
+    this.ext = 'jpg',
+    this.caption,
+  });
+}
+
+/// เปิดหน้ากล้องและแต่งรูป/วิดีโอแบบ IG (ถ่ายรูป/วิดีโอ 15s หรือเลือกจากแกลเลอรี -> แก้ไขก่อนส่ง)
+Future<PickedMedia?> pickMediaWithIgCamera(
+  BuildContext context, {
+  bool allowVideo = true,
+  bool showCaptionInput = false,
+  String sendLabel = 'ตกลง',
+}) {
+  return Navigator.push<PickedMedia>(
+    context,
+    MaterialPageRoute(
+      builder: (_) => IgCameraPage(
+        allowVideo: allowVideo,
+        showCaptionInput: showCaptionInput,
+        sendLabel: sendLabel,
+      ),
     ),
   );
-  if (src == null) return null;
-  final f = await ImagePicker().pickImage(source: src, maxWidth: 1080, imageQuality: 80);
-  if (f == null) return null;
-  return await f.readAsBytes();
+}
+
+/// เลือกรูปจากหน้ากล้อง IG (พร้อมแก้ไขรูปก่อนใช้)
+Future<Uint8List?> pickImage(BuildContext context) async {
+  final media = await pickMediaWithIgCamera(context, allowVideo: false, sendLabel: 'ใช้รูปนี้');
+  return media?.bytes;
 }
 
 // ============================================================ วิดเจ็ตทั่วไป
@@ -172,24 +202,211 @@ class NetImage extends StatelessWidget {
   final double? width, height;
   const NetImage(this.url, {super.key, this.fit = BoxFit.cover, this.width, this.height});
   @override
-  Widget build(BuildContext context) => Image.network(
-        url,
-        fit: fit,
+  Widget build(BuildContext context) {
+    if (isVideoUrl(url)) {
+      return NetVideoPlayer(url: url, fit: fit, width: width, height: height);
+    }
+    return Image.network(
+      url,
+      fit: fit,
+      width: width,
+      height: height,
+      loadingBuilder: (c, child, p) => p == null
+          ? child
+          : Container(
+              width: width,
+              height: height ?? 200,
+              color: Theme.of(c).colorScheme.surfaceContainerHighest,
+              child: const Center(child: CircularProgressIndicator(strokeWidth: 2)),
+            ),
+      errorBuilder: (c, _, __) => Container(
         width: width,
-        height: height,
-        loadingBuilder: (c, child, p) => p == null
-            ? child
-            : Container(
-                width: width, height: height ?? 200,
-                color: Theme.of(c).colorScheme.surfaceContainerHighest,
-                child: const Center(child: CircularProgressIndicator(strokeWidth: 2)),
-              ),
-        errorBuilder: (c, _, __) => Container(
-          width: width, height: height ?? 200,
-          color: Theme.of(c).colorScheme.surfaceContainerHighest,
-          child: const Icon(Icons.broken_image),
+        height: height ?? 200,
+        color: Theme.of(c).colorScheme.surfaceContainerHighest,
+        child: const Icon(Icons.broken_image),
+      ),
+    );
+  }
+}
+
+/// ตัวเล่นวิดีโอจาก URL (รองรับใน Feed, Story, Chat และหน้าโปรไฟล์)
+class NetVideoPlayer extends StatefulWidget {
+  final String url;
+  final BoxFit fit;
+  final double? width, height;
+  const NetVideoPlayer({
+    super.key,
+    required this.url,
+    this.fit = BoxFit.cover,
+    this.width,
+    this.height,
+  });
+
+  @override
+  State<NetVideoPlayer> createState() => _NetVideoPlayerState();
+}
+
+class _NetVideoPlayerState extends State<NetVideoPlayer> {
+  VideoPlayerController? _ctrl;
+  bool _ready = false;
+  bool _error = false;
+  bool _muted = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _initVideo();
+  }
+
+  @override
+  void didUpdateWidget(covariant NetVideoPlayer oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.url != widget.url) {
+      _ctrl?.dispose();
+      _initVideo();
+    }
+  }
+
+  Future<void> _initVideo() async {
+    setState(() {
+      _ready = false;
+      _error = false;
+    });
+    try {
+      final c = VideoPlayerController.networkUrl(Uri.parse(widget.url));
+      _ctrl = c;
+      await c.initialize();
+      await c.setLooping(true);
+      await c.play();
+      if (mounted) setState(() => _ready = true);
+    } catch (_) {
+      if (mounted) setState(() => _error = true);
+    }
+  }
+
+  @override
+  void dispose() {
+    _ctrl?.dispose();
+    super.dispose();
+  }
+
+  void _togglePlay() {
+    final c = _ctrl;
+    if (c == null || !_ready) return;
+    setState(() {
+      c.value.isPlaying ? c.pause() : c.play();
+    });
+  }
+
+  void _toggleMute() {
+    final c = _ctrl;
+    if (c == null || !_ready) return;
+    setState(() {
+      _muted = !_muted;
+      c.setVolume(_muted ? 0 : 1);
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_error) {
+      return Container(
+        width: widget.width,
+        height: widget.height ?? 220,
+        color: Colors.black87,
+        alignment: Alignment.center,
+        child: const Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(Icons.videocam_off_outlined, color: Colors.white70, size: 32),
+            SizedBox(height: 6),
+            Text('ไม่สามารถโหลดวิดีโอได้', style: TextStyle(color: Colors.white70, fontSize: 12)),
+          ],
         ),
       );
+    }
+    if (!_ready || _ctrl == null) {
+      return Container(
+        width: widget.width,
+        height: widget.height ?? 220,
+        color: Colors.black87,
+        alignment: Alignment.center,
+        child: const CircularProgressIndicator(strokeWidth: 2, color: kAccent),
+      );
+    }
+    final c = _ctrl!;
+    final ar = c.value.aspectRatio > 0 ? c.value.aspectRatio : (9 / 16);
+    Widget player = AspectRatio(
+      aspectRatio: ar,
+      child: VideoPlayer(c),
+    );
+    if (widget.width != null || widget.height != null) {
+      player = SizedBox(
+        width: widget.width,
+        height: widget.height,
+        child: FittedBox(
+          fit: widget.fit,
+          clipBehavior: Clip.hardEdge,
+          child: SizedBox(
+            width: c.value.size.width > 0 ? c.value.size.width : 360,
+            height: c.value.size.height > 0 ? c.value.size.height : 640,
+            child: VideoPlayer(c),
+          ),
+        ),
+      );
+    }
+
+    return GestureDetector(
+      onTap: _togglePlay,
+      child: Stack(
+        alignment: Alignment.center,
+        children: [
+          player,
+          if (!c.value.isPlaying)
+            Container(
+              padding: const EdgeInsets.all(12),
+              decoration: const BoxDecoration(color: Colors.black54, shape: BoxShape.circle),
+              child: const Icon(Icons.play_arrow_rounded, color: Colors.white, size: 36),
+            ),
+          Positioned(
+            top: 8,
+            left: 8,
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+              decoration: BoxDecoration(
+                color: Colors.black54,
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: const Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(Icons.play_circle_fill, color: Colors.white, size: 13),
+                  SizedBox(width: 4),
+                  Text('วิดีโอ', style: TextStyle(color: Colors.white, fontSize: 10, fontWeight: FontWeight.bold)),
+                ],
+              ),
+            ),
+          ),
+          Positioned(
+            bottom: 8,
+            right: 8,
+            child: GestureDetector(
+              onTap: _toggleMute,
+              child: Container(
+                padding: const EdgeInsets.all(6),
+                decoration: const BoxDecoration(color: Colors.black54, shape: BoxShape.circle),
+                child: Icon(
+                  _muted ? Icons.volume_off_rounded : Icons.volume_up_rounded,
+                  color: Colors.white,
+                  size: 16,
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
 }
 
 // ================================================================== ฟอร์ม

@@ -21,11 +21,12 @@ class _ChatsPageState extends State<ChatsPage> {
   String _preview(AppState s, Message? m) {
     if (m == null) return 'เริ่มแชทเลย';
     final mine = m.senderId == s.me!.id ? 'คุณ: ' : '';
-    final body = m.imageUrl != null && m.body.isEmpty
-        ? '📷 รูปภาพ'
+    final rawBody = m.body.replaceFirst(RegExp(r'^\[\[VOICE:\d+:\d+\]\]'), '');
+    final body = m.imageUrl != null && rawBody.isEmpty
+        ? (isVideoUrl(m.imageUrl) ? '🎬 วิดีโอ' : '📷 รูปภาพ')
         : m.postId != null
             ? '📎 แชร์โพสต์'
-            : m.body;
+            : rawBody;
     return '$mine$body';
   }
 

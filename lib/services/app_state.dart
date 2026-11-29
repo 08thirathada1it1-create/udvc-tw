@@ -273,7 +273,25 @@ class AppState extends ChangeNotifier {
             'comments(id,parent_id,author_id,body,created_at,comment_likes(user_id))')
         .order('created_at', ascending: false)
         .limit(150);
-    posts = data.map((j) => Post.fromJson(j)).toList();
+    final all = data.map((j) => Post.fromJson(j)).toList();
+    final now = DateTime.now();
+    // สตอรี่ที่ครบ 24 ชั่วโมงแล้ว (เฉพาะสตอรี่เท่านั้น โพสต์ปกติและแชทไม่ลบอัตโนมัติ)
+    final expiredStories = all.where((p) => p.isStory && now.difference(p.createdAt).inHours >= 24).toList();
+    posts = all.where((p) => !(p.isStory && now.difference(p.createdAt).inHours >= 24)).toList();
+    for (final st in expiredStories) {
+      if (me != null && (st.authorId == me!.id || isAdmin)) {
+        _cleanupExpiredStory(st);
+      }
+    }
+  }
+
+  Future<void> _cleanupExpiredStory(Post st) async {
+    try {
+      await sb.from('posts').delete().eq('id', st.id);
+      if (!st.isSharedPostStory) {
+        await _safeDeleteStorageUrl(st.imageUrl, excludingPostId: st.id);
+      }
+    } catch (_) {}
   }
 
   Future<void> _loadProducts() async {
@@ -286,10 +304,12 @@ class AppState extends ChangeNotifier {
     final all = data.map((j) => Buddy.fromJson(j)).toList();
     final expired = all.where((b) => b.isExpired).toList();
     buddies = all.where((b) => !b.isExpired).toList();
-    // ลบการ์ดที่ครบ 24 ชั่วโมงแล้วออกจากฐานข้อมูลอัตโนมัติ
+    // ลบการ์ดที่ครบ 24 ชั่วโมงแล้วออกจากฐานข้อมูลและ Storage อัตโนมัติ
     for (final b in expired) {
       if (me != null && (b.ownerId == me!.id || isAdmin)) {
-        sb.from('buddies').delete().eq('id', b.id).then((_) {}, onError: (_) {});
+        sb.from('buddies').delete().eq('id', b.id).then((_) {
+          deleteStorageUrl(b.imageUrl);
+        }, onError: (_) {});
       }
     }
   }
@@ -418,32 +438,87 @@ class AppState extends ChangeNotifier {
     required String bio,
     Uint8List? newAvatar,
   }) async {
-    final url = newAvatar != null ? await upload(newAvatar) : me!.avatarUrl;
+    final oldAvatar = me?.avatarUrl;
+    final url = newAvatar != null ? await upload(newAvatar) : oldAvatar;
     await sb.from('profiles').update({
       'name': name, 'level': level, 'major': major, 'bio': bio, 'avatar_url': url,
     }).eq('id', me!.id);
+    if (newAvatar != null && oldAvatar != null && oldAvatar != url) {
+      await deleteStorageUrl(oldAvatar);
+    }
     await reload(['profiles']);
   }
 
-  // ----------------------------------------------------------------- รูปภาพ
-  Future<String?> upload(Uint8List? bytes) async {
+  // ----------------------------------------------------------------- รูปภาพ / วิดีโอ & Storage Cleanup
+  static const int maxVideoBytes = 15 * 1024 * 1024; // 15 MB
+
+  Future<String?> upload(Uint8List? bytes, {bool isVideo = false, String? ext}) async {
     if (bytes == null) return null;
-    final path = '${me!.id}/${DateTime.now().millisecondsSinceEpoch}.jpg';
+    if (isVideo && bytes.length > maxVideoBytes) {
+      throw 'ขนาดไฟล์วิดีโอต้องไม่เกิน 15 MB (และไม่เกิน 15 วินาที)';
+    }
+    final extension = ext ?? (isVideo ? 'mp4' : 'jpg');
+    final contentType = isVideo ? 'video/mp4' : 'image/jpeg';
+    final path = '${me!.id}/${DateTime.now().millisecondsSinceEpoch}.$extension';
     await sb.storage
         .from('images')
-        .uploadBinary(path, bytes, fileOptions: const FileOptions(contentType: 'image/jpeg'));
+        .uploadBinary(path, bytes, fileOptions: FileOptions(contentType: contentType));
     return sb.storage.from('images').getPublicUrl(path);
   }
 
+  /// แยก path ใน bucket 'images' จาก public URL ของ Supabase Storage
+  String? _storagePathFromUrl(String? url) {
+    if (url == null || url.isEmpty) return null;
+    const marker = '/storage/v1/object/public/images/';
+    final idx = url.indexOf(marker);
+    if (idx == -1) return null;
+    final raw = url.substring(idx + marker.length).split('?').first;
+    return Uri.decodeFull(raw);
+  }
+
+  /// ลบไฟล์ออกจาก Supabase Storage ทันที
+  Future<void> deleteStorageUrl(String? url) async {
+    final path = _storagePathFromUrl(url);
+    if (path == null || path.isEmpty) return;
+    try {
+      await sb.storage.from('images').remove([path]);
+    } catch (e) {
+      debugPrint('deleteStorageUrl error ($path): $e');
+    }
+  }
+
+  /// ลบไฟล์จาก Storage โดยตรวจไม่ให้ลบไฟล์ที่โพสต์ต้นฉบับอื่นยังใช้งานอยู่ (เช่น กรณีแชร์โพสต์ลงสตอรี่)
+  Future<void> _safeDeleteStorageUrl(String? url, {String? excludingPostId}) async {
+    if (url == null || url.isEmpty) return;
+    final stillUsedByPost = posts.any((p) => p.id != excludingPostId && p.imageUrl == url);
+    if (stillUsedByPost) return;
+    await deleteStorageUrl(url);
+  }
+
   // ------------------------------------------------------------ โพสต์ / สตอรี่
-  Future<void> createPost({required String caption, Uint8List? image, required bool story}) async {
-    final url = await upload(image);
+  Future<void> createPost({
+    required String caption,
+    Uint8List? image,
+    bool isVideo = false,
+    required bool story,
+  }) async {
+    final url = await upload(image, isVideo: isVideo);
     await sb.from('posts').insert({'caption': caption, 'image_url': url, 'is_story': story});
     await reload(['posts']);
   }
 
   Future<void> deletePost(String id) async {
+    Post? target = postById(id);
+    if (target == null) {
+      try {
+        final rows = await sb.from('posts').select('id,author_id,caption,image_url,is_story,created_at').eq('id', id);
+        if (rows.isNotEmpty) target = Post.fromJson(rows.first);
+      } catch (_) {}
+    }
     await sb.from('posts').delete().eq('id', id);
+    if (target != null && !target.isSharedPostStory) {
+      await _safeDeleteStorageUrl(target.imageUrl, excludingPostId: id);
+    }
     await reload(['posts']);
   }
 
@@ -532,7 +607,15 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> deleteProduct(String id) async {
+    String? imgUrl;
+    for (final m in products) {
+      if (m.id == id) {
+        imgUrl = m.imageUrl;
+        break;
+      }
+    }
     await sb.from('products').delete().eq('id', id);
+    await deleteStorageUrl(imgUrl);
     await reload(['products']);
   }
 
@@ -559,7 +642,15 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> deleteBuddy(String id) async {
+    String? imgUrl;
+    for (final b in buddies) {
+      if (b.id == id) {
+        imgUrl = b.imageUrl;
+        break;
+      }
+    }
     await sb.from('buddies').delete().eq('id', id);
+    await deleteStorageUrl(imgUrl);
     await reload(['buddies']);
   }
 
@@ -583,14 +674,37 @@ class AppState extends ChangeNotifier {
   }
 
   // -------------------------------------------------------------------- แชท
-  Future<void> sendMessage(String chatId, {String? body, Uint8List? image}) async {
-    final url = await upload(image);
+  Future<void> sendMessage(
+    String chatId, {
+    String? body,
+    Uint8List? image,
+    bool isVideo = false,
+  }) async {
+    final url = await upload(image, isVideo: isVideo);
     await sb.from('messages').insert({'chat_id': chatId, 'body': body ?? '', 'image_url': url});
     await reload(['chats']);
   }
 
   Future<void> unsend(String messageId) async {
+    String? mediaUrl;
+    String? postId;
+    for (final c in chats) {
+      for (final m in c.messages) {
+        if (m.id == messageId) {
+          mediaUrl = m.imageUrl;
+          postId = m.postId;
+          break;
+        }
+      }
+    }
     await sb.from('messages').delete().eq('id', messageId);
+    if (mediaUrl != null && postId == null) {
+      // ตรวจว่าไม่ใช่รูปสินค้าที่ยังอยู่ใน Shop
+      final usedByProduct = products.any((p) => p.imageUrl == mediaUrl);
+      if (!usedByProduct) {
+        await deleteStorageUrl(mediaUrl);
+      }
+    }
     await reload(['chats']);
   }
 
@@ -623,7 +737,15 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> deleteEvent(String id) async {
+    String? imgUrl;
+    for (final e in events) {
+      if (e.id == id) {
+        imgUrl = e.imageUrl;
+        break;
+      }
+    }
     await sb.from('events').delete().eq('id', id);
+    await deleteStorageUrl(imgUrl);
     await reload(['events']);
   }
 
@@ -661,7 +783,15 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> deleteReport(String id) async {
+    String? imgUrl;
+    for (final r in reports) {
+      if (r.id == id) {
+        imgUrl = r.imageUrl;
+        break;
+      }
+    }
     await sb.from('reports').delete().eq('id', id);
+    await deleteStorageUrl(imgUrl);
     await reload(['reports']);
   }
 
