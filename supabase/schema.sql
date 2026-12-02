@@ -269,12 +269,32 @@ create policy "images upload" on storage.objects for insert to authenticated
 create policy "images delete" on storage.objects for delete to authenticated
   using (bucket_id = 'images' and ((storage.foldername(name))[1] = auth.uid()::text or public.is_admin()));
 
+-- ---------- การโทร / วิดีโอคอล (WebRTC Signaling) ----------
+create table if not exists public.calls (
+  id uuid primary key default gen_random_uuid(),
+  chat_id uuid not null references public.chats(id) on delete cascade,
+  caller_id uuid not null default auth.uid() references public.profiles(id) on delete cascade,
+  callee_id uuid not null references public.profiles(id) on delete cascade,
+  is_video boolean not null default false,
+  status text not null default 'ringing' check (status in ('ringing','accepted','declined','ended')),
+  offer jsonb,
+  answer jsonb,
+  caller_candidates jsonb not null default '[]'::jsonb,
+  callee_candidates jsonb not null default '[]'::jsonb,
+  created_at timestamptz not null default now()
+);
+alter table public.calls enable row level security;
+create policy "calls read"   on public.calls for select to authenticated using (auth.uid() in (caller_id, callee_id));
+create policy "calls insert" on public.calls for insert to authenticated with check (caller_id = auth.uid());
+create policy "calls update" on public.calls for update to authenticated using (auth.uid() in (caller_id, callee_id));
+create policy "calls delete" on public.calls for delete to authenticated using (auth.uid() in (caller_id, callee_id));
+
 -- ============================================================
 -- Realtime (ให้แชทและฟีดอัปเดตทันที)
 -- ============================================================
 alter publication supabase_realtime add table
   public.profiles, public.posts, public.post_likes, public.comments, public.comment_likes,
-  public.products, public.buddies, public.chats, public.messages, public.events, public.event_rsvps, public.reports;
+  public.products, public.buddies, public.chats, public.messages, public.events, public.event_rsvps, public.reports, public.calls;
 
 -- ============================================================
 -- ตั้งตัวเองเป็น admin (แก้ชื่อผู้ใช้ แล้วรันหลังสมัครสมาชิกในแอปแล้ว)

@@ -27,15 +27,13 @@ class _CreatePostPageState extends State<CreatePostPage> {
   @override
   void initState() {
     super.initState();
-    // ถ้ากด + เพิ่มสตอรี่ ให้เด้งเปิดหน้ากล้อง IG ทันทีเหมือนไอจี
-    if (widget.initialStory) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted && !_autoOpenedStoryCam) {
-          _autoOpenedStoryCam = true;
-          _openIgCamera();
-        }
-      });
-    }
+    // เปิดเข้าหน้าสร้างโพสต์/สตอรี่ ให้โชว์หน้ากล้อง IG สดทันทีเหมือนไอจี (กด X เพื่อกลับมาพิมพ์ข้อความอย่างเดียวได้)
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && !_autoOpenedStoryCam) {
+        _autoOpenedStoryCam = true;
+        _openIgCamera();
+      }
+    });
   }
 
   @override

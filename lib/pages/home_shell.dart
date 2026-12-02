@@ -174,7 +174,9 @@ class _HomeShellState extends State<HomeShell> {
                                     ? '📎 แชร์โพสต์ให้คุณ'
                                     : (bannerMsg.imageUrl != null && bannerMsg.body.isEmpty
                                         ? (isVideoUrl(bannerMsg.imageUrl) ? '🎬 ส่งวิดีโอ' : '📷 ส่งรูปภาพ')
-                                        : bannerMsg.body.replaceFirst(RegExp(r'^\[\[VOICE:\d+:\d+\]\]'), '')),
+                                        : bannerMsg.body
+                                            .replaceFirst(RegExp(r'^\[\[VOICE_URL:[^|\]]+\|\d+:\d+\]\]'), '')
+                                            .replaceFirst(RegExp(r'^\[\[VOICE:\d+:\d+\]\]'), '')),
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                                 style: TextStyle(fontSize: 12, color: Theme.of(context).colorScheme.onSurfaceVariant),

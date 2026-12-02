@@ -21,7 +21,9 @@ class _ChatsPageState extends State<ChatsPage> {
   String _preview(AppState s, Message? m) {
     if (m == null) return 'เริ่มแชทเลย';
     final mine = m.senderId == s.me!.id ? 'คุณ: ' : '';
-    final rawBody = m.body.replaceFirst(RegExp(r'^\[\[VOICE:\d+:\d+\]\]'), '');
+    final rawBody = m.body
+        .replaceFirst(RegExp(r'^\[\[VOICE_URL:[^|\]]+\|\d+:\d+\]\]'), '')
+        .replaceFirst(RegExp(r'^\[\[VOICE:\d+:\d+\]\]'), '');
     final body = m.imageUrl != null && rawBody.isEmpty
         ? (isVideoUrl(m.imageUrl) ? '🎬 วิดีโอ' : '📷 รูปภาพ')
         : m.postId != null
@@ -63,11 +65,22 @@ class _ChatsPageState extends State<ChatsPage> {
                     for (final c in list)
                       Builder(builder: (context) {
                         final unread = s.isChatUnread(c);
+                        final muted = s.isChatMuted(c.id);
                         return ListTile(
                           leading: Avatar(s.pf(c.otherId), radius: 26),
-                          title: Text(
-                            s.pf(c.otherId).name,
-                            style: TextStyle(fontWeight: unread ? FontWeight.w900 : FontWeight.bold),
+                          title: Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  s.pf(c.otherId).name,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(fontWeight: unread ? FontWeight.w900 : FontWeight.bold),
+                                ),
+                              ),
+                              if (muted)
+                                Icon(Icons.notifications_off_outlined, size: 16, color: Theme.of(context).hintColor),
+                            ],
                           ),
                           subtitle: Text(
                             '${_preview(s, c.last)}${c.last != null ? ' · ${shortTime(c.last!.createdAt)}' : ''}',
@@ -78,13 +91,32 @@ class _ChatsPageState extends State<ChatsPage> {
                               color: unread ? Theme.of(context).colorScheme.onSurface : null,
                             ),
                           ),
-                          trailing: unread
-                              ? Container(
+                          trailing: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              IconButton(
+                                icon: Icon(
+                                  muted ? Icons.notifications_off_outlined : Icons.notifications_active_outlined,
+                                  size: 19,
+                                  color: muted ? Theme.of(context).hintColor : kAccent,
+                                ),
+                                tooltip: muted ? 'เปิดการแจ้งเตือนแชทนี้' : 'ปิดการแจ้งเตือนแชทนี้',
+                                onPressed: () {
+                                  s.toggleMuteChat(c.id);
+                                  snack(
+                                    context,
+                                    s.isChatMuted(c.id) ? 'ปิดการแจ้งเตือนแชทนี้แล้ว 🔕' : 'เปิดการแจ้งเตือนแชทนี้แล้ว 🔔',
+                                  );
+                                },
+                              ),
+                              if (unread)
+                                Container(
                                   width: 10,
                                   height: 10,
                                   decoration: const BoxDecoration(color: kAccent, shape: BoxShape.circle),
-                                )
-                              : null,
+                                ),
+                            ],
+                          ),
                           onTap: () {
                             s.markChatRead(c.id);
                             Navigator.push(

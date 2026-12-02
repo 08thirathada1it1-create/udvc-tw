@@ -8,6 +8,7 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../config.dart';
 import '../models/models.dart';
+import 'notification_service.dart';
 
 /// แปลงข้อผิดพลาดเป็นข้อความที่อ่านง่าย
 String errText(Object e) {
@@ -34,6 +35,7 @@ class AppState extends ChangeNotifier {
   ThemeMode themeMode = ThemeMode.system;
   Set<String> passed = {};
   Set<String> seenStories = {};
+  Set<String> mutedChatIds = {};
   Map<String, Set<String>> followsByUser = {};
   Map<String, String> lastReadMsgId = {};
   final Set<String> _notifiedMsgIds = {};
@@ -42,6 +44,8 @@ class AppState extends ChangeNotifier {
   Message? incomingBannerMessage;
   Timer? _bannerTimer;
   bool _initialChatsLoaded = false;
+  Map<String, dynamic>? incomingCall;
+  String? activeCallId;
   bool booting = true;
 
   SharedPreferences? _prefs;
@@ -146,6 +150,76 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
+  // ---------------------------------------------------------------- เปิด/ปิดการแจ้งเตือนรายแชท
+  bool isChatMuted(String chatId) => mutedChatIds.contains(chatId);
+
+  Future<void> toggleMuteChat(String chatId) async {
+    if (me == null) return;
+    if (mutedChatIds.contains(chatId)) {
+      mutedChatIds.remove(chatId);
+    } else {
+      mutedChatIds.add(chatId);
+    }
+    await _prefs?.setStringList('muted_chats_${me!.id}', mutedChatIds.toList());
+    notifyListeners();
+  }
+
+  // ---------------------------------------------------------------- สายโทรเข้า / วิดีโอคอล
+  Future<void> _checkIncomingCalls() async {
+    if (me == null) return;
+    try {
+      final data = await sb
+          .from('calls')
+          .select()
+          .eq('callee_id', me!.id)
+          .eq('status', 'ringing')
+          .order('created_at', ascending: false)
+          .limit(1);
+      if (data.isEmpty) {
+        if (incomingCall != null) {
+          incomingCall = null;
+          await NotificationService.cancelCallNotification();
+          notifyListeners();
+        }
+        return;
+      }
+      final row = data.first;
+      final created = DateTime.tryParse((row['created_at'] ?? '') as String)?.toLocal();
+      if (created != null && DateTime.now().difference(created).inSeconds > 60) {
+        return;
+      }
+      final cid = row['id'] as String;
+      if (activeCallId == cid) return;
+      final isNew = incomingCall?['id'] != cid;
+      incomingCall = row;
+      if (isNew) {
+        final caller = pf(row['caller_id'] as String);
+        final isVideo = (row['is_video'] ?? false) as bool;
+        await NotificationService.showIncomingCall(
+          callId: cid,
+          callerName: caller.name,
+          isVideo: isVideo,
+        );
+      }
+      notifyListeners();
+    } catch (_) {}
+  }
+
+  void clearIncomingCall() {
+    incomingCall = null;
+    NotificationService.cancelCallNotification();
+    notifyListeners();
+  }
+
+  Future<void> declineIncomingCall(String callId) async {
+    incomingCall = null;
+    await NotificationService.cancelCallNotification();
+    notifyListeners();
+    try {
+      await sb.from('calls').update({'status': 'declined'}).eq('id', callId);
+    } catch (_) {}
+  }
+
   // ---------------------------------------------------------------- เริ่มต้น
   Future<void> init() async {
     _prefs = await SharedPreferences.getInstance();
@@ -200,10 +274,13 @@ class AppState extends ChangeNotifier {
         return;
       }
       seenStories = (_prefs?.getStringList('seen_stories_${me!.id}') ?? []).toSet();
+      mutedChatIds = (_prefs?.getStringList('muted_chats_${me!.id}') ?? []).toSet();
       followsByUser[me!.id] = (_prefs?.getStringList('following_${me!.id}') ?? []).toSet();
       _initialChatsLoaded = false;
+      await NotificationService.init();
       await Future.wait(['posts', 'products', 'buddies', 'events', 'reports', 'chats', 'follows']
           .map((n) => _loaders[n]!().catchError((Object e) {})));
+      await _checkIncomingCalls();
       _subscribe();
     } catch (e) {
       debugPrint('boot error: $e');
@@ -237,6 +314,12 @@ class AppState extends ChangeNotifier {
         callback: (payload) => _sched(name),
       );
     });
+    ch.onPostgresChanges(
+      event: PostgresChangeEvent.all,
+      schema: 'public',
+      table: 'calls',
+      callback: (_) => _checkIncomingCalls(),
+    );
     ch.subscribe();
     _channel = ch;
   }
@@ -367,7 +450,7 @@ class AppState extends ChangeNotifier {
           _notifiedMsgIds.add(l.id);
         } else if (!_notifiedMsgIds.contains(l.id)) {
           _notifiedMsgIds.add(l.id);
-          if (l.senderId != me!.id && activeChatId != c.id) {
+          if (l.senderId != me!.id && activeChatId != c.id && !isChatMuted(c.id)) {
             incomingBannerChatId = c.id;
             incomingBannerMessage = l;
             _bannerTimer?.cancel();
@@ -376,6 +459,19 @@ class AppState extends ChangeNotifier {
               incomingBannerMessage = null;
               notifyListeners();
             });
+            final sender = pf(l.senderId);
+            final previewText = l.postId != null
+                ? '📎 แชร์โพสต์ให้คุณ'
+                : (l.imageUrl != null && l.body.isEmpty
+                    ? '📷 ส่งรูป/วิดีโอ'
+                    : l.body
+                        .replaceFirst(RegExp(r'^\[\[VOICE_URL:[^|\]]+\|\d+:\d+\]\]'), '')
+                        .replaceFirst(RegExp(r'^\[\[VOICE:\d+:\d+\]\]'), ''));
+            NotificationService.showChatMessage(
+              chatId: c.id,
+              senderName: sender.name,
+              body: previewText,
+            );
           } else if (activeChatId == c.id) {
             lastReadMsgId[c.id] = l.id;
             _prefs?.setString('chat_read_${me!.id}_${c.id}', l.id);
@@ -463,6 +559,15 @@ class AppState extends ChangeNotifier {
     await sb.storage
         .from('images')
         .uploadBinary(path, bytes, fileOptions: FileOptions(contentType: contentType));
+    return sb.storage.from('images').getPublicUrl(path);
+  }
+
+  /// อัปโหลดไฟล์เสียง (ข้อความเสียงในแชท)
+  Future<String> uploadAudio(Uint8List bytes) async {
+    final path = '${me!.id}/voice_${DateTime.now().millisecondsSinceEpoch}.m4a';
+    await sb.storage
+        .from('images')
+        .uploadBinary(path, bytes, fileOptions: const FileOptions(contentType: 'audio/mp4'));
     return sb.storage.from('images').getPublicUrl(path);
   }
 
@@ -688,11 +793,13 @@ class AppState extends ChangeNotifier {
   Future<void> unsend(String messageId) async {
     String? mediaUrl;
     String? postId;
+    String? msgBody;
     for (final c in chats) {
       for (final m in c.messages) {
         if (m.id == messageId) {
           mediaUrl = m.imageUrl;
           postId = m.postId;
+          msgBody = m.body;
           break;
         }
       }
@@ -703,6 +810,12 @@ class AppState extends ChangeNotifier {
       final usedByProduct = products.any((p) => p.imageUrl == mediaUrl);
       if (!usedByProduct) {
         await deleteStorageUrl(mediaUrl);
+      }
+    }
+    if (msgBody != null) {
+      final vm = RegExp(r'^\[\[VOICE_URL:([^|\]]+)\|\d+:\d+\]\]').firstMatch(msgBody);
+      if (vm != null) {
+        await deleteStorageUrl(vm.group(1));
       }
     }
     await reload(['chats']);

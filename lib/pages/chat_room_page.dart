@@ -1,7 +1,12 @@
 import 'dart:async';
 
+import 'package:audioplayers/audioplayers.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:image_picker/image_picker.dart';
+import 'package:path_provider/path_provider.dart';
 import 'package:provider/provider.dart';
+import 'package:record/record.dart';
 
 import '../models/models.dart';
 import '../services/app_state.dart';
@@ -9,6 +14,7 @@ import '../theme.dart';
 import '../utils/format.dart';
 import '../widgets/common.dart';
 import '../widgets/item_viewer.dart';
+import 'call_page.dart';
 import 'user_profile_page.dart';
 
 /// ห้องแชทแบบ IG:
@@ -27,7 +33,8 @@ class _ChatRoomPageState extends State<ChatRoomPage> {
   final scroll = ScrollController();
   AppState? _appState;
 
-  // สถานะการอัดเสียงข้อความเสียงแบบ IG
+  // สถานะการอัดเสียงข้อความเสียงจริงแบบ IG
+  final AudioRecorder _recorder = AudioRecorder();
   bool _recordingVoice = false;
   int _voiceSeconds = 0;
   Timer? _voiceTimer;
@@ -45,6 +52,7 @@ class _ChatRoomPageState extends State<ChatRoomPage> {
   @override
   void dispose() {
     _voiceTimer?.cancel();
+    _recorder.dispose();
     if (_appState?.activeChatId == widget.chatId) {
       _appState?.activeChatId = null;
     }
@@ -93,19 +101,42 @@ class _ChatRoomPageState extends State<ChatRoomPage> {
     _toBottom();
   }
 
-  void _startVoiceRecord() {
-    _voiceTimer?.cancel();
-    setState(() {
-      _recordingVoice = true;
-      _voiceSeconds = 0;
-    });
-    _voiceTimer = Timer.periodic(const Duration(seconds: 1), (t) {
-      if (!mounted) return;
-      setState(() => _voiceSeconds++);
-      if (_voiceSeconds >= 60) {
-        _finishVoiceRecord(send: true);
+  Future<void> _startVoiceRecord() async {
+    try {
+      final ok = await _recorder.hasPermission();
+      if (!ok) {
+        if (mounted) snack(context, 'กรุณาอนุญาตการใช้งานไมโครโฟนเพื่ออัดเสียง');
+        return;
       }
-    });
+      String recPath = '';
+      if (!kIsWeb) {
+        final dir = await getTemporaryDirectory();
+        recPath = '${dir.path}/voice_${DateTime.now().millisecondsSinceEpoch}.m4a';
+      }
+      await _recorder.start(
+        const RecordConfig(
+          encoder: AudioEncoder.aacLc,
+          bitRate: 64000,
+          sampleRate: 44100,
+        ),
+        path: recPath,
+      );
+      _voiceTimer?.cancel();
+      if (!mounted) return;
+      setState(() {
+        _recordingVoice = true;
+        _voiceSeconds = 0;
+      });
+      _voiceTimer = Timer.periodic(const Duration(seconds: 1), (t) {
+        if (!mounted) return;
+        setState(() => _voiceSeconds++);
+        if (_voiceSeconds >= 60) {
+          _finishVoiceRecord(send: true);
+        }
+      });
+    } catch (e) {
+      if (mounted) snack(context, 'ไม่สามารถเริ่มอัดเสียงได้: $e');
+    }
   }
 
   Future<void> _finishVoiceRecord({required bool send}) async {
@@ -115,14 +146,26 @@ class _ChatRoomPageState extends State<ChatRoomPage> {
       _recordingVoice = false;
       _voiceSeconds = 0;
     });
+    String? recordedPath;
+    try {
+      recordedPath = await _recorder.stop();
+    } catch (_) {}
     if (!send || !mounted) return;
+    if (recordedPath == null || recordedPath.isEmpty) {
+      snack(context, 'ไม่พบไฟล์เสียงที่อัด');
+      return;
+    }
     final mm = (sec ~/ 60).toString();
     final ss = (sec % 60).toString().padLeft(2, '0');
     final s = context.read<AppState>();
-    await guard(
-      context,
-      () => s.sendMessage(widget.chatId, body: '[[VOICE:$mm:$ss]]🎙️ ข้อความเสียง ($mm:$ss)'),
-    );
+    await guard(context, () async {
+      final bytes = await XFile(recordedPath!).readAsBytes();
+      final audioUrl = await s.uploadAudio(bytes);
+      await s.sendMessage(
+        widget.chatId,
+        body: '[[VOICE_URL:$audioUrl|$mm:$ss]]🎙️ ข้อความเสียง ($mm:$ss)',
+      );
+    });
     _toBottom();
   }
 
@@ -130,7 +173,11 @@ class _ChatRoomPageState extends State<ChatRoomPage> {
     final durationSec = await Navigator.push<int>(
       context,
       MaterialPageRoute(
-        builder: (_) => _IgCallScreen(other: other, isVideo: video),
+        builder: (_) => CallPage(
+          chatId: widget.chatId,
+          other: other,
+          isVideo: video,
+        ),
       ),
     );
     if (!mounted || durationSec == null) return;
@@ -223,6 +270,24 @@ class _ChatRoomPageState extends State<ChatRoomPage> {
           ]),
         ),
         actions: [
+          IconButton(
+            icon: Icon(
+              s.isChatMuted(widget.chatId)
+                  ? Icons.notifications_off_outlined
+                  : Icons.notifications_active_outlined,
+              color: s.isChatMuted(widget.chatId) ? Theme.of(context).hintColor : null,
+            ),
+            tooltip: s.isChatMuted(widget.chatId) ? 'เปิดการแจ้งเตือนแชทนี้' : 'ปิดการแจ้งเตือนแชทนี้',
+            onPressed: () {
+              s.toggleMuteChat(widget.chatId);
+              snack(
+                context,
+                s.isChatMuted(widget.chatId)
+                    ? 'ปิดการแจ้งเตือนแชทนี้แล้ว 🔕'
+                    : 'เปิดการแจ้งเตือนแชทนี้แล้ว 🔔',
+              );
+            },
+          ),
           IconButton(
             icon: const Icon(Icons.call_outlined),
             tooltip: 'โทรด้วยเสียง',
@@ -463,25 +528,99 @@ class _Bubble extends StatefulWidget {
 }
 
 class _BubbleState extends State<_Bubble> {
+  static final RegExp _voiceUrlRe = RegExp(r'^\[\[VOICE_URL:([^|\]]+)\|(\d+:\d+)\]\]');
   static final RegExp _voiceRe = RegExp(r'^\[\[VOICE:(\d+:\d+)\]\]');
+  final AudioPlayer _audioPlayer = AudioPlayer();
+  StreamSubscription<Duration>? _durSub;
+  StreamSubscription<Duration>? _posSub;
+  StreamSubscription<void>? _doneSub;
+
   bool _playingVoice = false;
+  Duration _totalDur = Duration.zero;
+  Duration _curPos = Duration.zero;
   Timer? _playTimer;
+
+  @override
+  void initState() {
+    super.initState();
+    _durSub = _audioPlayer.onDurationChanged.listen((d) {
+      if (mounted) setState(() => _totalDur = d);
+    });
+    _posSub = _audioPlayer.onPositionChanged.listen((p) {
+      if (mounted) setState(() => _curPos = p);
+    });
+    _doneSub = _audioPlayer.onPlayerComplete.listen((_) {
+      if (mounted) {
+        setState(() {
+          _playingVoice = false;
+          _curPos = Duration.zero;
+        });
+      }
+    });
+  }
 
   @override
   void dispose() {
     _playTimer?.cancel();
+    _durSub?.cancel();
+    _posSub?.cancel();
+    _doneSub?.cancel();
+    _audioPlayer.dispose();
     super.dispose();
   }
 
-  void _toggleVoicePlay() {
+  Duration _parseMmSs(String s) {
+    final parts = s.split(':');
+    if (parts.length != 2) return const Duration(seconds: 5);
+    final m = int.tryParse(parts[0]) ?? 0;
+    final sec = int.tryParse(parts[1]) ?? 5;
+    return Duration(minutes: m, seconds: sec);
+  }
+
+  String _fmtDur(Duration d) {
+    final total = d.inSeconds < 0 ? 0 : d.inSeconds;
+    final m = total ~/ 60;
+    final s = (total % 60).toString().padLeft(2, '0');
+    return '$m:$s';
+  }
+
+  Future<void> _toggleVoicePlay(String? audioUrl, String fallbackMmSs) async {
     _playTimer?.cancel();
     if (_playingVoice) {
-      setState(() => _playingVoice = false);
+      await _audioPlayer.pause();
+      if (mounted) setState(() => _playingVoice = false);
       return;
     }
+    if (audioUrl != null && audioUrl.isNotEmpty) {
+      if (_totalDur == Duration.zero) {
+        _totalDur = _parseMmSs(fallbackMmSs);
+      }
+      setState(() => _playingVoice = true);
+      try {
+        await _audioPlayer.play(UrlSource(audioUrl));
+      } catch (e) {
+        if (mounted) {
+          setState(() => _playingVoice = false);
+          snack(context, 'ไม่สามารถเล่นไฟล์เสียงได้: $e');
+        }
+      }
+      return;
+    }
+    // กรณีข้อความเสียงแบบเดิม (ไม่มี URL)
+    final total = _parseMmSs(fallbackMmSs);
+    _totalDur = total;
+    _curPos = Duration.zero;
     setState(() => _playingVoice = true);
-    _playTimer = Timer(const Duration(seconds: 4), () {
-      if (mounted) setState(() => _playingVoice = false);
+    _playTimer = Timer.periodic(const Duration(seconds: 1), (t) {
+      if (!mounted) return;
+      setState(() {
+        _curPos += const Duration(seconds: 1);
+        if (_curPos >= _totalDur) {
+          _playingVoice = false;
+          _curPos = Duration.zero;
+          t.cancel();
+        }
+      });
     });
   }
 
@@ -493,16 +632,21 @@ class _BubbleState extends State<_Bubble> {
     final postAuthor = widget.postAuthor;
     final bigEmoji = m.body == '👍' || m.body == '❤️';
     final isSharedPost = m.postId != null;
+    final voiceUrlMatch = _voiceUrlRe.firstMatch(m.body);
     final voiceMatch = _voiceRe.firstMatch(m.body);
-    final isVoice = voiceMatch != null;
-    final voiceDur = voiceMatch?.group(1) ?? '0:05';
+    final isVoice = voiceUrlMatch != null || voiceMatch != null;
+    final voiceUrl = voiceUrlMatch?.group(1);
+    final baseVoiceDur = voiceUrlMatch?.group(2) ?? voiceMatch?.group(1) ?? '0:05';
+    final effectiveTotal = _totalDur > Duration.zero ? _totalDur : _parseMmSs(baseVoiceDur);
+    final remainingDur = effectiveTotal - _curPos;
+    final displayVoiceDur = _playingVoice ? _fmtDur(remainingDur) : baseVoiceDur;
     final img = m.imageUrl ?? post?.imageUrl;
     final bare = !isSharedPost && !isVoice && (bigEmoji || (img != null && m.body.isEmpty));
 
     return Align(
       alignment: mine ? Alignment.centerRight : Alignment.centerLeft,
       child: GestureDetector(
-        onTap: isVoice ? _toggleVoicePlay : widget.onTapPost,
+        onTap: isVoice ? () => _toggleVoicePlay(voiceUrl, baseVoiceDur) : widget.onTapPost,
         onDoubleTap: widget.onLike,
         onLongPress: widget.onLongPress,
         child: Container(
@@ -615,7 +759,7 @@ class _BubbleState extends State<_Bubble> {
                     ),
                     const SizedBox(width: 8),
                     Text(
-                      voiceDur,
+                      displayVoiceDur,
                       style: TextStyle(
                         fontSize: 12,
                         fontWeight: FontWeight.bold,
@@ -673,176 +817,6 @@ class _BubbleState extends State<_Bubble> {
               ),
           ]),
         ),
-      ),
-    );
-  }
-}
-
-/// หน้าจอโทรด้วยเสียงและวิดีโอคอลสไตล์ Instagram
-class _IgCallScreen extends StatefulWidget {
-  final Profile other;
-  final bool isVideo;
-  const _IgCallScreen({required this.other, required this.isVideo});
-
-  @override
-  State<_IgCallScreen> createState() => _IgCallScreenState();
-}
-
-class _IgCallScreenState extends State<_IgCallScreen> {
-  bool _connected = false;
-  bool _muted = false;
-  bool _speaker = true;
-  late bool _camOn = widget.isVideo;
-  int _sec = 0;
-  Timer? _timer;
-
-  @override
-  void initState() {
-    super.initState();
-    _timer = Timer.periodic(const Duration(seconds: 1), (t) {
-      if (!mounted) return;
-      setState(() {
-        if (!_connected && t.tick >= 2) {
-          _connected = true;
-        } else if (_connected) {
-          _sec++;
-        }
-      });
-    });
-  }
-
-  @override
-  void dispose() {
-    _timer?.cancel();
-    super.dispose();
-  }
-
-  String _fmtDur() {
-    final mm = (_sec ~/ 60).toString().padLeft(2, '0');
-    final ss = (_sec % 60).toString().padLeft(2, '0');
-    return '$mm:$ss';
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      backgroundColor: const Color(0xFF120B07),
-      body: Stack(
-        fit: StackFit.expand,
-        children: [
-          // พื้นหลังสายโทร / วิดีโอคอล
-          Container(
-            decoration: BoxDecoration(
-              gradient: LinearGradient(
-                begin: Alignment.topCenter,
-                end: Alignment.bottomCenter,
-                colors: _camOn
-                    ? const [Color(0xFF2C1D14), Color(0xFF151E29), Color(0xFF0E0906)]
-                    : const [Color(0xFF281209), Color(0xFF120804)],
-              ),
-            ),
-          ),
-
-          // กรอบกล้องของตัวเองมุมขวาบนเมื่อเปิดกล้องวิดีโอคอล
-          if (_camOn)
-            Positioned(
-              top: 64,
-              right: 16,
-              child: Container(
-                width: 105,
-                height: 155,
-                decoration: BoxDecoration(
-                  color: const Color(0xFF261710),
-                  borderRadius: BorderRadius.circular(18),
-                  border: Border.all(color: Colors.white30, width: 1.5),
-                  boxShadow: const [BoxShadow(color: Colors.black54, blurRadius: 12)],
-                ),
-                child: const Column(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    Icon(Icons.videocam_rounded, color: kAccent, size: 32),
-                    SizedBox(height: 6),
-                    Text('กล้องของคุณ', style: TextStyle(color: Colors.white70, fontSize: 11)),
-                  ],
-                ),
-              ),
-            ),
-
-          SafeArea(
-            child: Column(
-              children: [
-                const SizedBox(height: 48),
-                Avatar(widget.other, radius: 52),
-                const SizedBox(height: 16),
-                Text(
-                  widget.other.name,
-                  style: const TextStyle(color: Colors.white, fontSize: 24, fontWeight: FontWeight.bold),
-                ),
-                const SizedBox(height: 6),
-                Text(
-                  _connected
-                      ? '${_camOn ? 'วิดีโอคอล' : 'สายสนทนาเสียง'} · ${_fmtDur()}'
-                      : 'กำลังเรียกสาย @${widget.other.username}...',
-                  style: const TextStyle(color: Colors.white70, fontSize: 14),
-                ),
-                const Spacer(),
-                // แถบปุ่มควบคุมสายด้านล่างแบบ IG
-                Container(
-                  margin: const EdgeInsets.fromLTRB(24, 0, 24, 32),
-                  padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
-                  decoration: BoxDecoration(
-                    color: Colors.white12,
-                    borderRadius: BorderRadius.circular(40),
-                  ),
-                  child: Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                    children: [
-                      _callBtn(
-                        icon: _camOn ? Icons.videocam : Icons.videocam_off,
-                        active: _camOn,
-                        onTap: () => setState(() => _camOn = !_camOn),
-                      ),
-                      _callBtn(
-                        icon: _muted ? Icons.mic_off : Icons.mic,
-                        active: !_muted,
-                        onTap: () => setState(() => _muted = !_muted),
-                      ),
-                      _callBtn(
-                        icon: _speaker ? Icons.volume_up : Icons.volume_off,
-                        active: _speaker,
-                        onTap: () => setState(() => _speaker = !_speaker),
-                      ),
-                      GestureDetector(
-                        onTap: () => Navigator.pop(context, _connected ? (_sec < 1 ? 1 : _sec) : 0),
-                        child: Container(
-                          width: 56,
-                          height: 56,
-                          decoration: const BoxDecoration(color: Colors.redAccent, shape: BoxShape.circle),
-                          child: const Icon(Icons.call_end_rounded, color: Colors.white, size: 28),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _callBtn({required IconData icon, required bool active, required VoidCallback onTap}) {
-    return GestureDetector(
-      onTap: onTap,
-      child: Container(
-        width: 48,
-        height: 48,
-        decoration: BoxDecoration(
-          color: active ? Colors.white24 : Colors.black45,
-          shape: BoxShape.circle,
-        ),
-        child: Icon(icon, color: Colors.white, size: 24),
       ),
     );
   }

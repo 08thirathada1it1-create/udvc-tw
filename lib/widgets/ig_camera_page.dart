@@ -1,6 +1,8 @@
+import 'dart:async';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
+import 'package:camera/camera.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:image_picker/image_picker.dart';
@@ -46,7 +48,17 @@ class _DrawStroke {
   _DrawStroke(this.points, this.color);
 }
 
-class _IgCameraPageState extends State<IgCameraPage> {
+class _IgCameraPageState extends State<IgCameraPage> with WidgetsBindingObserver {
+  // กล้องสด (Live Camera) แบบ Instagram
+  List<CameraDescription> _cameras = [];
+  CameraController? _camCtrl;
+  int _camIdx = 0;
+  bool _camInitializing = true;
+  String? _camError;
+  bool _isRecording = false;
+  int _recordSec = 0;
+  Timer? _recordTimer;
+
   // โหมดด้านซ้าย: 'normal', 'aa', 'boomerang', 'layout'
   String _camTool = 'normal';
   bool _videoMode = false;
@@ -89,7 +101,98 @@ class _IgCameraPageState extends State<IgCameraPage> {
   ];
 
   @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _initLiveCamera();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final c = _camCtrl;
+    if (c == null || !c.value.isInitialized) return;
+    if (state == AppLifecycleState.inactive) {
+      c.dispose();
+    } else if (state == AppLifecycleState.resumed) {
+      _startCameraController(_cameras[_camIdx]);
+    }
+  }
+
+  Future<void> _initLiveCamera() async {
+    try {
+      _cameras = await availableCameras();
+      if (_cameras.isEmpty) {
+        if (mounted) {
+          setState(() {
+            _camInitializing = false;
+            _camError = 'ไม่พบกล้องในอุปกรณ์นี้';
+          });
+        }
+        return;
+      }
+      await _startCameraController(_cameras[_camIdx]);
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _camInitializing = false;
+          _camError = 'กรุณาอนุญาตการใช้งานกล้องและไมโครโฟน';
+        });
+      }
+    }
+  }
+
+  Future<void> _startCameraController(CameraDescription desc) async {
+    final old = _camCtrl;
+    _camCtrl = null;
+    await old?.dispose();
+    final ctrl = CameraController(
+      desc,
+      ResolutionPreset.high,
+      enableAudio: widget.allowVideo,
+    );
+    _camCtrl = ctrl;
+    try {
+      await ctrl.initialize();
+      await ctrl.setFlashMode(_flashOn ? FlashMode.torch : FlashMode.off);
+      if (mounted) {
+        setState(() {
+          _camInitializing = false;
+          _camError = null;
+        });
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _camInitializing = false;
+          _camError = 'ไม่สามารถเปิดกล้องได้: $e';
+        });
+      }
+    }
+  }
+
+  Future<void> _switchLiveCamera() async {
+    if (_cameras.length < 2) {
+      snack(context, 'อุปกรณ์นี้มีกล้องเพียงตัวเดียว');
+      return;
+    }
+    _camIdx = (_camIdx + 1) % _cameras.length;
+    setState(() => _camInitializing = true);
+    await _startCameraController(_cameras[_camIdx]);
+  }
+
+  Future<void> _toggleFlash() async {
+    final next = !_flashOn;
+    setState(() => _flashOn = next);
+    try {
+      await _camCtrl?.setFlashMode(next ? FlashMode.torch : FlashMode.off);
+    } catch (_) {}
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _recordTimer?.cancel();
+    _camCtrl?.dispose();
     _captionCtrl.dispose();
     super.dispose();
   }
@@ -138,6 +241,20 @@ class _IgCameraPageState extends State<IgCameraPage> {
 
   Future<void> _takePhoto({ImageSource source = ImageSource.camera}) async {
     try {
+      if (source == ImageSource.camera && _camCtrl != null && _camCtrl!.value.isInitialized) {
+        final f = await _camCtrl!.takePicture();
+        final b = await f.readAsBytes();
+        if (!mounted) return;
+        setState(() {
+          _capturedBytes = b;
+          _isVideo = false;
+          _editingAaCanvas = false;
+          _strokes.clear();
+          _overlays.clear();
+          _filterIdx = 0;
+        });
+        return;
+      }
       final f = await ImagePicker().pickImage(source: source, maxWidth: 1200, imageQuality: 85);
       if (f == null || !mounted) return;
       final b = await f.readAsBytes();
@@ -151,7 +268,62 @@ class _IgCameraPageState extends State<IgCameraPage> {
         _filterIdx = 0;
       });
     } catch (e) {
-      if (mounted) snack(context, 'ไม่สามารถเปิดกล้องได้: $e');
+      if (mounted) snack(context, 'ไม่สามารถถ่ายรูปได้: $e');
+    }
+  }
+
+  Future<void> _startHoldVideoRecording() async {
+    if (!widget.allowVideo || _isRecording) return;
+    final c = _camCtrl;
+    if (c == null || !c.value.isInitialized) {
+      await _recordOrPickVideo(source: ImageSource.camera);
+      return;
+    }
+    try {
+      await c.startVideoRecording();
+      _recordTimer?.cancel();
+      setState(() {
+        _isRecording = true;
+        _recordSec = 0;
+      });
+      _recordTimer = Timer.periodic(const Duration(seconds: 1), (t) {
+        if (!mounted) return;
+        setState(() => _recordSec++);
+        if (_recordSec >= 15) {
+          _stopHoldVideoRecording();
+        }
+      });
+    } catch (e) {
+      if (mounted) snack(context, 'ไม่สามารถเริ่มอัดวิดีโอได้: $e');
+    }
+  }
+
+  Future<void> _stopHoldVideoRecording() async {
+    if (!_isRecording) return;
+    _recordTimer?.cancel();
+    setState(() {
+      _isRecording = false;
+      _recordSec = 0;
+    });
+    final c = _camCtrl;
+    if (c == null || !c.value.isRecordingVideo) return;
+    try {
+      final f = await c.stopVideoRecording();
+      final b = await f.readAsBytes();
+      if (!mounted) return;
+      if (b.length > kMaxVideoBytes) {
+        snack(context, 'ไฟล์วิดีโอมีขนาด ${(b.length / (1024 * 1024)).toStringAsFixed(1)} MB (เกิน 15 MB)');
+        return;
+      }
+      setState(() {
+        _capturedBytes = b;
+        _isVideo = true;
+        _editingAaCanvas = false;
+        _strokes.clear();
+        _overlays.clear();
+      });
+    } catch (e) {
+      if (mounted) snack(context, 'ไม่สามารถบันทึกวิดีโอได้: $e');
     }
   }
 
@@ -439,11 +611,12 @@ class _IgCameraPageState extends State<IgCameraPage> {
   // 1. หน้ากล้อง IG (ตรงตามรูปที่ผู้ใช้ส่งมา: X มุมบนซ้าย, Aa / ∞ / ⊞ / ⌄ ด้านซ้าย, ปุ่มชัตเตอร์วงกลมขาวด้านล่าง, ไอคอนแกลเลอรีมุมซ้ายล่าง)
   // ============================================================
   Widget _buildCameraViewfinder() {
-    final isBoomerangOrVideo = _videoMode || _camTool == 'boomerang';
+    final isBoomerangOrVideo = _videoMode || _camTool == 'boomerang' || _isRecording;
+    final camReady = _camCtrl != null && _camCtrl!.value.isInitialized;
     return Stack(
       fit: StackFit.expand,
       children: [
-        // พื้นหลังกล้องสีดำ (หรือตัวอย่างโหมด Aa / Layout)
+        // ภาพกล้องสดเต็มจอทันทีเมื่อเข้าหน้ากล้อง (หรือโหมด Aa / Layout)
         GestureDetector(
           onTap: () {
             if (_camTool == 'aa') {
@@ -465,6 +638,40 @@ class _IgCameraPageState extends State<IgCameraPage> {
             child: Stack(
               fit: StackFit.expand,
               children: [
+                if (_camTool != 'aa' && camReady)
+                  FittedBox(
+                    fit: BoxFit.cover,
+                    child: SizedBox(
+                      width: _camCtrl!.value.previewSize?.height ?? 720,
+                      height: _camCtrl!.value.previewSize?.width ?? 1280,
+                      child: CameraPreview(_camCtrl!),
+                    ),
+                  )
+                else if (_camTool != 'aa' && _camInitializing)
+                  const Center(child: CircularProgressIndicator(color: kAccent))
+                else if (_camTool != 'aa' && _camError != null)
+                  Center(
+                    child: Padding(
+                      padding: const EdgeInsets.all(24),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const Icon(Icons.videocam_off_outlined, color: Colors.white54, size: 48),
+                          const SizedBox(height: 10),
+                          Text(
+                            _camError!,
+                            textAlign: TextAlign.center,
+                            style: const TextStyle(color: Colors.white70, fontSize: 13),
+                          ),
+                          const SizedBox(height: 12),
+                          OutlinedButton(
+                            onPressed: _initLiveCamera,
+                            child: const Text('ลองเปิดกล้องอีกครั้ง', style: TextStyle(color: Colors.white)),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
                 if (_camTool == 'layout')
                   // เส้นแบ่งช่องโหมด Layout เหมือน IG
                   Column(
@@ -495,7 +702,26 @@ class _IgCameraPageState extends State<IgCameraPage> {
                       style: TextStyle(color: Colors.white70, fontSize: 16, fontWeight: FontWeight.w600),
                     ),
                   ),
-                if (isBoomerangOrVideo)
+                if (_isRecording)
+                  Positioned(
+                    top: 18,
+                    left: 0,
+                    right: 0,
+                    child: Center(
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+                        decoration: BoxDecoration(
+                          color: Colors.redAccent,
+                          borderRadius: BorderRadius.circular(20),
+                        ),
+                        child: Text(
+                          '● กำลังอัดวิดีโอ ${_recordSec}s / 15s',
+                          style: const TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold),
+                        ),
+                      ),
+                    ),
+                  )
+                else if (isBoomerangOrVideo)
                   Positioned(
                     top: 18,
                     left: 0,
@@ -504,7 +730,7 @@ class _IgCameraPageState extends State<IgCameraPage> {
                       child: Container(
                         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
                         decoration: BoxDecoration(
-                          color: Colors.redAccent.withOpacity(0.85),
+                          color: Colors.black54,
                           borderRadius: BorderRadius.circular(20),
                         ),
                         child: const Text(
@@ -539,7 +765,7 @@ class _IgCameraPageState extends State<IgCameraPage> {
               children: [
                 IconButton(
                   icon: Icon(_flashOn ? Icons.flash_on : Icons.flash_off, color: Colors.white, size: 24),
-                  onPressed: () => setState(() => _flashOn = !_flashOn),
+                  onPressed: _toggleFlash,
                 ),
                 InkWell(
                   borderRadius: BorderRadius.circular(20),
@@ -666,15 +892,16 @@ class _IgCameraPageState extends State<IgCameraPage> {
                 onTap: () {
                   if (_camTool == 'aa') {
                     _startAaCanvasEditor();
+                  } else if (_isRecording) {
+                    _stopHoldVideoRecording();
                   } else if (isBoomerangOrVideo) {
-                    _recordOrPickVideo(source: ImageSource.camera);
+                    _startHoldVideoRecording();
                   } else {
                     _takePhoto(source: ImageSource.camera);
                   }
                 },
-                onLongPress: widget.allowVideo
-                    ? () => _recordOrPickVideo(source: ImageSource.camera)
-                    : null,
+                onLongPressStart: widget.allowVideo ? (_) => _startHoldVideoRecording() : null,
+                onLongPressEnd: widget.allowVideo ? (_) => _stopHoldVideoRecording() : null,
                 child: Container(
                   width: 82,
                   height: 82,
@@ -682,13 +909,13 @@ class _IgCameraPageState extends State<IgCameraPage> {
                   decoration: BoxDecoration(
                     shape: BoxShape.circle,
                     border: Border.all(
-                      color: isBoomerangOrVideo ? kAccent : Colors.white,
-                      width: 4.5,
+                      color: _isRecording ? Colors.redAccent : (isBoomerangOrVideo ? kAccent : Colors.white),
+                      width: _isRecording ? 6 : 4.5,
                     ),
                   ),
                   child: Container(
                     decoration: BoxDecoration(
-                      color: isBoomerangOrVideo ? Colors.redAccent : Colors.white,
+                      color: _isRecording ? Colors.redAccent : (isBoomerangOrVideo ? Colors.redAccent : Colors.white),
                       shape: BoxShape.circle,
                     ),
                   ),
@@ -725,7 +952,7 @@ class _IgCameraPageState extends State<IgCameraPage> {
                 ),
               IconButton(
                 icon: const Icon(Icons.cameraswitch_outlined, color: Colors.white70, size: 24),
-                onPressed: () => snack(context, 'สลับกล้องหน้า/หลังในหน้ากล้องระบบ'),
+                onPressed: _switchLiveCamera,
               ),
             ],
           ),
